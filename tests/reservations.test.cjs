@@ -12,10 +12,10 @@ const runtime = scripts.find(([, attrs, source]) => !attrs.trim() && source.incl
 const bootstrap = runtime.search(/^\s*\(\(\)\s*=>\s*\{/m);
 assert.ok(bootstrap > 0);
 const api = vm.runInNewContext(runtime.slice(0, bootstrap) + `
-  ({ createStampPlanner, defaultReservation, stampReservationStatus, reservationDisplayEntry, reservationHint,
+  ({ createStampPlanner, defaultReservation, stampReservationStatus, reservationDisplayEntry, reservationHint, plannedCheckInLabel,
      validatedReservation, reservationDayError, reservationStartMinute })
 `, { Path2D: class {} });
-const { createStampPlanner, defaultReservation, stampReservationStatus, reservationDisplayEntry, reservationHint,
+const { createStampPlanner, defaultReservation, stampReservationStatus, reservationDisplayEntry, reservationHint, plannedCheckInLabel,
   validatedReservation, reservationDayError, reservationStartMinute } = api;
 const planner = createStampPlanner(data);
 const activities = data.calendar.activities;
@@ -43,13 +43,18 @@ test('calendar and route hints distinguish open, booked and ordinary activities'
   const current = '2026-12-12T09:00:00';
   const activity = byName.get('皮卡丘');
   const booked = reservationDisplayEntry(activity, { date: '2026-12-13', time: '14:10' }, current);
-  assert.match(reservationHint(booked), /已预约 12\/13 14:10 开始/);
-  assert.match(reservationHint(booked), /14:00 报到/);
-  const midnight = reservationDisplayEntry(activity, { date: '2026-12-13', time: '00:05' }, current);
-  assert.match(reservationHint(midnight), /12\/12 23:55 报到/);
+  assert.match(reservationHint(booked, String), /已预约 12\/13 14:10 开始 · 默认 14:00 报到/);
+  const slot = { date: '2026-12-13', time: '00:05' };
+  const midnight = reservationDisplayEntry(activity, slot, current);
+  assert.match(reservationHint(midnight, String), /已预约 12\/13 00:05 开始 · 默认 00:00 报到/);
+  const day = planner.planForDate({ date: slot.date, target: 'all', owned: ownAllExcept(activity.name),
+    reservations: { [activity.id]: slot } }).days[0];
+  const [block] = blocks(day);
+  const report = plannedCheckInLabel(block, (minute) => new Date(minute * 60000).toISOString().slice(11, 16));
+  assert.match(reservationHint(midnight, String, report), /当前路线 00:00 报到（提前 5 分钟）/);
   const open = reservationDisplayEntry(activity, null, current);
-  assert.match(reservationHint(open), /已开放预约，尚未登记场次/);
-  assert.equal(reservationHint(reservationDisplayEntry(byName.get('古月鸟'), null, current)), '');
+  assert.match(reservationHint(open, String), /已开放预约，尚未登记场次/);
+  assert.equal(reservationHint(reservationDisplayEntry(byName.get('古月鸟'), null, current), String), '');
 });
 
 test('new bookings default to Shanghai tomorrow at ten within the activity window', () => {
@@ -96,8 +101,8 @@ test('the registration form and planner agree on same-day session boundaries and
     const activity = byName.get(name);
     const owned = ownAllExcept(name);
     for (const [time, error] of [
-      ['00:00', /报到会跨到前一天/], ['00:09', /报到会跨到前一天/], [overrun, /结束时间会跨到次日/],
-      ['00:10', null], [latest, null],
+      ['00:00', /报到会跨到前一天/], ['00:04', /报到会跨到前一天/], [overrun, /结束时间会跨到次日/],
+      ['00:05', null], ['00:09', null], ['00:10', null], [latest, null],
     ]) {
       const slot = { date, time };
       assert.equal(validatedReservation(activity, slot)?.time, time, 'even an old out-of-bounds registration remains readable');
@@ -112,7 +117,8 @@ test('the registration form and planner agree on same-day session boundaries and
           assert.equal(message, '');
           const [block] = blocks(plan.days[0]);
           assert.equal(block.startMinute, reservationStartMinute(time));
-          assert.equal(block.checkInStartMinute, block.startMinute - 10);
+          assert.equal(block.checkInStartMinute, Math.max(0, block.startMinute - 10));
+          assert.equal(block.checkInMinutes, Math.min(10, block.startMinute));
           assert.ok(block.checkInStartMinute >= 0 && block.endMinute <= 1440);
         }
       }
@@ -148,7 +154,7 @@ test('incompatible check-ins produce a visible conflict in both planners', () =>
   };
   for (const plan of [planner.planForDate({ reservations, date }), planner.recommend({ reservations, fromDate: date })]) {
     assert.equal(plan.days.length, 0);
-    assert.match(plan.reservationConflicts.join(' '), /火焰鸟.*14:50.*报到/);
+    assert.match(plan.reservationConflicts.join(' '), /火焰鸟.*最少预留 5 分钟.*最晚 14:55 报到/);
   }
 });
 
