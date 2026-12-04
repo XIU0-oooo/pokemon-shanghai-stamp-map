@@ -170,3 +170,32 @@ test('removing the last booking restores flexible scheduling and dates without a
   assert.equal(JSON.stringify(restored), JSON.stringify(planner.planForDate(options)));
   assert.equal(planner.planForDate({ ...options, reservations, date: '2027-01-04' }).count, 0);
 });
+
+test('a three-stamp goal can use the second booked outing for a same-venue favorite', () => {
+  const reservations = {
+    [byName.get('皮卡丘').id]: { date: '2026-12-05', time: '14:00' },
+    [byName.get('闪电鸟').id]: { date: '2026-12-19', time: '14:00' },
+  };
+  const plan = planner.recommend({ target: 3, availability: 'weekends', fromDate: '2026-12-04',
+    preferred: ['惊角鹿'], reservations });
+  assert.equal(plan.count, 3);
+  assert.equal(plan.preferredCount, 1);
+  assert.equal(plan.travelMinutes, 0);
+  assert.deepEqual(Array.from(plan.days, (day) => day.date), ['2026-12-05', '2026-12-19']);
+  assert.ok(blocks(plan.days[1]).some((block) => block.activity.name === '惊角鹿'));
+});
+
+test('all thirty stamps fit on the four booked dates in the primary and alternative routes', () => {
+  const slots = [
+    ['图图犬', '2026-12-06', '12:05'], ['小锻匠', '2026-12-12', '13:40'],
+    ['啃果虫', '2026-12-20', '14:00'], ['海豹球', '2026-12-26', '12:30'],
+  ];
+  const reservations = Object.fromEntries(slots.map(([name, date, time]) => [byName.get(name).id, { date, time }]));
+  const plan = planner.recommend({ target: 30, availability: 'flexible', fromDate: '2026-12-04',
+    preferred: ['惊角鹿', '西狮海壬', '皮卡丘', '海豹球', '巧锻匠'], reservations });
+  assert.equal(plan.alternatives.length, 2);
+  for (const route of [plan, ...plan.alternatives]) {
+    assert.equal(route.count, 30);
+    assert.deepEqual(Array.from(route.days, (day) => day.date), slots.map(([, date]) => date));
+  }
+});

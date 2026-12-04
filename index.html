@@ -3045,6 +3045,14 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
   const recommendationClose = 1290;
   const dailyClose = 1320;
   const lunchMinutes = 45;
+  const earliestLunchStart = 11 * 60 + 40;
+  const preferredLunchStart = 13 * 60;
+  const latestLunchStart = 14 * 60;
+  const lunchDelay = (day) => Math.max(0, (day.lunch?.startMinute ?? 0) - latestLunchStart);
+  function compareScores(a, b) {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  }
   const maxSessionCut = 10;
   const activities = calendar.activities;
   const placeIds = [...new Set(activities.map((activity) => activity.placeId))];
@@ -3603,7 +3611,7 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
   const referenceOrder = (style, date, anchor) => style === 'early' ? dayNumber(date) :
     Math.abs(dayNumber(date) - dayNumber(anchor)) + (style === 'weekend' && isWorkday(date) ? 10 : 0);
 
-  function buildReservedDay({ date, slots, eligibleMask, cap, preferredMask, strategy, departure, closeMinute, seedActivities }) {
+  function buildReservedDay({ date, slots, eligibleMask, cap, preferredMask, strategy, departure, closeMinute, seedActivities, replayOrder }) {
     const clock = (minute) => String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
     const failed = (message) => ({ day: null, mask: 0, conflicts: [date.slice(5).replace('-', '/') + ' ' + message] });
     const dateMask = availableOn.get(date) ?? 0;
@@ -3642,7 +3650,7 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
         // Without a fixed departure the outing can start with lunch at the
         // first venue, instead of waiting for the first check-in to start it.
         if (lunchIndex === 0 && !workingEvening) {
-          startMinute = Math.min(firstCheckIn, Math.max(earliestDeparture, Math.min(780, firstCheckIn - lunchMinutes)));
+          startMinute = Math.min(firstCheckIn, Math.max(earliestDeparture, Math.min(preferredLunchStart, firstCheckIn - lunchMinutes)));
         }
       }
       let cursor = startMinute;
@@ -3655,8 +3663,8 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
       const stops = [];
       let origin;
       const addLunch = (stop, latestEnd) => {
-        const earliest = Math.max(cursor, 700);
-        const at = Number.isFinite(latestEnd) ? Math.max(earliest, Math.min(780, latestEnd - lunchMinutes)) : earliest;
+        const earliest = Math.max(cursor, earliestLunchStart);
+        const at = Number.isFinite(latestEnd) ? Math.max(earliest, Math.min(preferredLunchStart, latestEnd - lunchMinutes)) : earliest;
         lunch = { startMinute: at, endMinute: at + lunchMinutes, placeId: stop.id, stopIndex: stops.length - 1 };
         cursor = lunch.endMinute;
         stop.endMinute = cursor;
@@ -3673,6 +3681,11 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
         let stop = stops[stops.length - 1];
         if (changedVenue) {
           const leg = previous ? travel[previous.venue][venue] : fromOrigin ? departure.legs[venue] : firstLeg;
+          // Eat before the transfer if it would take us past the lunch window.
+          // Starting immediately uses the same 45 minutes on either side of the ride.
+          if (i === lunchIndex && previous && cursor >= earliestLunchStart && cursor + leg.minutes > latestLunchStart) {
+            addLunch(stop);
+          }
           cursor += leg.minutes;
           travelMinutes += leg.minutes;
           if (previous) crossDistricts += Number(places[previous.activity.placeId].district !== places[activity.placeId].district);
@@ -3686,7 +3699,7 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
         }
         const moved = !changedVenue && activity.location !== previous.activity.location;
         const moveBeforeMinutes = !moved ? 0 : groupKey(activity.location) === groupKey(previous.activity.location) ? 5 : 8;
-        if (i === lunchIndex) addLunch(stop, minute === undefined ? undefined : minute - checkIn - moveBeforeMinutes);
+        if (i === lunchIndex && !lunch) addLunch(stop, minute === undefined ? undefined : minute - checkIn - moveBeforeMinutes);
         cursor += moveBeforeMinutes;
         const reportAt = minute === undefined ? Math.max(start, cursor) : minute - checkIn;
         if (cursor > reportAt) {
@@ -3769,14 +3782,17 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
 
     function schedule(entries) {
       const day = fitAppointments(entries);
-      if (day.conflict || day.startMinute >= 780 || day.endMinute - Math.max(start, day.startMinute) <= 180) return day;
+      if (day.conflict || day.startMinute >= preferredLunchStart || day.endMinute - Math.max(start, day.startMinute) <= 180) return day;
       let bestDay;
       let bestPenalty = Infinity;
       for (let i = 0; i <= entries.length; i++) {
         const candidate = fitAppointments(entries, i);
         if (candidate.conflict) continue;
-        const penalty = Math.abs(candidate.lunch.startMinute - 780);
+        const penalty = Math.abs(candidate.lunch.startMinute - preferredLunchStart);
+        // Respect booked check-ins. If they fill the entire lunch window, keep
+        // those sessions and take the earliest feasible break afterwards.
         const difference = bestDay && ((candidate.checkInReductionMinutes ?? 0) - (bestDay.checkInReductionMinutes ?? 0) ||
+          lunchDelay(candidate) - lunchDelay(bestDay) ||
           (candidate.compressedMinutes ?? 0) - (bestDay.compressedMinutes ?? 0) ||
           penalty - bestPenalty || candidate.endMinute - bestDay.endMinute);
         if (!bestDay || difference < 0) {
@@ -3788,18 +3804,123 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
     }
 
     if (!sequence.length) return { day: null, mask: 0, conflicts: [] };
+    // Cross-day moves already supply a complete order. Recheck the same transit,
+    // meal, check-in and session rules without filling the gaps a second time.
+    if (replayOrder) {
+      const entries = replayOrder.map((activity) => toEntry(activity,
+        appointments.find((slot) => slot.activity.id === activity.id)?.minute));
+      const replay = schedule(entries);
+      return replay.conflict ? failed(replay.conflict) : { day: replay, mask: maskForNames(replayOrder.map((activity) => activity.name)), conflicts: [] };
+    }
     const fixedDay = schedule(sequence);
     if (fixedDay.conflict) return failed(fixedDay.conflict);
     const options = selected(dateMask & eligibleMask & ~mask).map((activity) => toEntry(activity));
+    // Compare complete timetables. Travel includes the first leg when a departure
+    // point is set, and the fixed appointments have already been checked by schedule().
+    function orderScore(day) {
+      return [lunchDelay(day), travelCost(day), flexibleMinutes(day),
+        day.travelMinutes, day.stops.length, day.endMinute - day.startMinute, day.crossDistricts];
+    }
     function score(candidate, activity) {
       const favorite = Number(Boolean(preferredMask & activityBits.get(activity.name)));
-      const cut = candidate.compressedMinutes ?? 0;
-      const metrics = [candidate.endMinute - candidate.startMinute + cut, candidate.crossDistricts, candidate.checkInReductionMinutes ?? 0, cut];
-      if (strategy === 'easy') return [rank[activity.type], candidate.travelMinutes, ...metrics];
+      const metrics = orderScore(candidate);
+      if (strategy === 'easy') return [rank[activity.type], ...metrics];
       if (strategy === 'direct') return [candidate.travelMinutes, candidate.stops.length, ...metrics];
       if (strategy === 'preferred') return [candidate.travelMinutes, -favorite, ...metrics];
-      if (strategy === 'fan' || strategy === 'recommendation') return [-favorite, ...metrics, candidate.travelMinutes];
-      return [...metrics, candidate.travelMinutes];
+      if (strategy === 'fan' || strategy === 'recommendation') return [-favorite, ...metrics];
+      return metrics;
+    }
+    const exactDays = new Map();
+    function improveOrder(entries, day) {
+      // A one-stop move can miss a shorter route when it takes two changes to
+      // regroup a visit around a reservation. For a small itinerary, check all
+      // orders that preserve the booked sessions' chronological order.
+      const fixed = entries.filter((entry) => entry.minute !== undefined);
+      if (fixed.length === entries.length) return day;
+      const maxOrderTrials = 5040;
+      let orders = 1;
+      for (let n = fixed.length + 1; n <= entries.length && orders <= maxOrderTrials; n++) orders *= n;
+      if (orders <= maxOrderTrials) {
+        const mask = maskForNames(entries.map((entry) => entry.activity.name));
+        if (exactDays.has(mask)) return exactDays.get(mask);
+        const trial = [];
+        const used = new Set();
+        let bestScore = orderScore(day);
+        // After the first stop, each remaining entry needs one incoming leg.
+        // This bound remains valid even when a venue is visited twice.
+        const minLeg = new Map(entries.map((entry) => [entry, Math.min(...entries.filter((other) => other !== entry)
+          .map((other) => travel[other.venue][entry.venue].minutes))]));
+        function visit(nextFixed, transit, remainingLowerBound, earliestEnd) {
+          if (trial.length === entries.length) {
+            const candidate = schedule(trial);
+            if (candidate.conflict) return;
+            const priority = orderScore(candidate);
+            if (compareScores(priority, bestScore) < 0) {
+              day = candidate;
+              bestScore = priority;
+            }
+            return;
+          }
+          const previous = trial[trial.length - 1];
+          for (const entry of entries) {
+            const booked = entry.minute !== undefined;
+            if (used.has(entry) || (booked && entry !== fixed[nextFixed])) continue;
+            const leg = previous ? travel[previous.venue][entry.venue].minutes : fromOrigin ? departure.legs[entry.venue].minutes : 0;
+            const minutes = transit + leg;
+            const lowerBound = remainingLowerBound - minLeg.get(entry);
+            if (bestScore[0] === 0 && minutes + lowerBound > bestScore[1]) continue;
+            const arrival = earliestEnd + leg;
+            if (booked && arrival > entry.minute - sameVenueMinimumCheckIn) continue;
+            const minimumDuration = entry.duration - (entry.activity.type === 'walk' ? 0 : maxSessionCut);
+            const earliestStart = booked ? entry.minute : Math.max(start, arrival) + entry.checkIn;
+            trial.push(entry);
+            used.add(entry);
+            visit(nextFixed + Number(booked), minutes, lowerBound, earliestStart + minimumDuration);
+            used.delete(entry);
+            trial.pop();
+          }
+        }
+        visit(0, 0, [...minLeg.values()].reduce((sum, minutes) => sum + minutes, 0),
+          fromOrigin || workingEvening ? earliestDeparture : 0);
+        exactDays.set(mask, day);
+        return day;
+      }
+      // Move an optional activity, or a whole uninterrupted visit, on either
+      // side of its original gap. Booked activities never change relative order.
+      for (let pass = 0; pass < 3; pass++) {
+        let bestEntries = entries;
+        let bestScore = orderScore(day);
+        for (let start = 0; start < entries.length; start++) {
+          if (entries[start].minute !== undefined) continue;
+          let end = start + 1;
+          while (end < entries.length && entries[end].minute === undefined && entries[end].venue === entries[start].venue) end++;
+          const lengths = end === start + 1 ? [1] : [1, end - start];
+          for (const length of lengths) {
+            const block = entries.slice(start, start + length);
+            const rest = [...entries.slice(0, start), ...entries.slice(start + length)];
+            for (let i = 0; i <= rest.length; i++) {
+              if (i === start) continue;
+              const trial = [...rest.slice(0, i), ...block, ...rest.slice(i)];
+              if (bestScore[0] === 0) {
+                let minutes = fromOrigin ? departure.legs[trial[0].venue].minutes : 0;
+                for (let j = 1; j < trial.length; j++) minutes += travel[trial[j - 1].venue][trial[j].venue].minutes;
+                if (minutes > bestScore[1]) continue;
+              }
+              const candidate = schedule(trial);
+              if (candidate.conflict) continue;
+              const priority = orderScore(candidate);
+              if (compareScores(priority, bestScore) < 0) {
+                bestEntries = trial;
+                bestScore = priority;
+                day = candidate;
+              }
+            }
+          }
+        }
+        if (bestEntries === entries) break;
+        entries = bestEntries;
+      }
+      return day;
     }
     function fillGaps(sequence, day, mask) {
       while (sequence.length < cap) {
@@ -3812,8 +3933,7 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
             const candidate = schedule(candidateSequence);
             if (candidate.conflict) continue;
             const priority = score(candidate, entry.activity);
-            const difference = best && priority.findIndex((value, index) => value !== best.priority[index]);
-            if (!best || (difference >= 0 && priority[difference] < best.priority[difference])) {
+            if (!best || compareScores(priority, best.priority) < 0) {
               best = { candidate, candidateSequence, bit, priority };
             }
           }
@@ -3823,7 +3943,7 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
         day = best.candidate;
         mask |= best.bit;
       }
-      return { day, mask, conflicts: [] };
+      return { day: improveOrder(sequence, day), mask, conflicts: [] };
     }
 
     // Inserting optional stamps one at a time can strand the later ones. Also
@@ -3846,6 +3966,9 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
     const replay = schedule(ordered);
     if (replay.conflict) return greedy;
     const seeded = fillGaps(ordered, replay, seedMask);
+    if (seeded.mask === greedy.mask) {
+      return compareScores(orderScore(seeded.day), orderScore(greedy.day)) < 0 ? seeded : greedy;
+    }
     function metrics(result) {
       const { day, mask } = result;
       return { count: day.count, preferredCount: count(mask & preferredMask), duration: day.endMinute - day.startMinute + (day.compressedMinutes ?? 0),
@@ -4165,6 +4288,83 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
     return { byDate, mask };
   }
 
+  // A short, nearby transfer can justify using flexible minutes, but a long
+  // detour to squeeze in another stop should not win just by filling a wait.
+  const flexibleMinutes = (trip) => (trip.compressedMinutes ?? 0) + (trip.checkInReductionMinutes ?? 0);
+  const travelCost = (trip) => trip.travelMinutes + 2 * flexibleMinutes(trip);
+
+  function improveBookedTrips(plans, bookings, departure, favorites) {
+    const dayCache = new Map();
+    const orderOf = (day) => day.stops.flatMap((stop) => stop.activities);
+    function scheduleOrder(date, order) {
+      const slots = bookings.byDate.get(date);
+      const mask = maskForNames(order.map((activity) => activity.name));
+      const key = date + ':' + (slots ? order.map((activity) => activity.id).join('/') : mask);
+      if (dayCache.has(key)) return dayCache.get(key);
+      let day = null;
+      if (slots) {
+        day = buildReservedDay({ date, slots, eligibleMask: mask, departure,
+          closeMinute: recommendationClose, replayOrder: order }).day;
+      } else {
+        const startMinute = startOn(date, departure);
+        if (fits(mask, startMinute, routingOn(date, departure))) day = buildDay(date, mask, startMinute, departure);
+      }
+      dayCache.set(key, day);
+      return day;
+    }
+    const changed = [];
+    for (const plan of plans) {
+      const days = plan.days.slice();
+      if (days.length < 2) continue;
+      // Only move flexible check-ins. Confirmed appointments keep their date and
+      // sequence, and moving a stamp may never displace another stamp or outing.
+      let improved = false;
+      for (let pass = 0; pass < 4; pass++) {
+        let best;
+        for (const [i, from] of days.entries()) {
+          const order = orderOf(from);
+          if (order.length === 1) continue;
+          for (const item of order) {
+            const bit = activityBits.get(item.name);
+            if (item.type !== 'walk' || (bookings.mask & bit)) continue;
+            const shortened = scheduleOrder(from.date, order.filter((activity) => activity !== item));
+            if (!shortened) continue;
+            for (const [j, to] of days.entries()) {
+              if (i === j || !includesDate(item, to.date) ||
+                  (!bookings.byDate.has(from.date) && !bookings.byDate.has(to.date)) ||
+                  ((favorites & bit) && plan.goal === activities.length && to.date > from.date)) continue;
+              const other = orderOf(to);
+              // Open days already compute their own shortest venue order.
+              const last = bookings.byDate.has(to.date) ? other.length : 0;
+              for (let k = 0; k <= last; k++) {
+                const extended = scheduleOrder(to.date, [...other.slice(0, k), item, ...other.slice(k)]);
+                if (!extended) continue;
+                const gain = [
+                  lunchDelay(from) + lunchDelay(to) - lunchDelay(shortened) - lunchDelay(extended),
+                  travelCost(from) + travelCost(to) - travelCost(shortened) - travelCost(extended),
+                  flexibleMinutes(from) + flexibleMinutes(to) - flexibleMinutes(shortened) - flexibleMinutes(extended),
+                  (from.endMinute - from.startMinute) + (to.endMinute - to.startMinute) -
+                    (shortened.endMinute - shortened.startMinute) - (extended.endMinute - extended.startMinute),
+                ];
+                const firstChange = gain.find((value) => value !== 0);
+                if (!(firstChange > 0)) continue;
+                if (!best || compareScores(gain, best.gain) > 0) {
+                  best = { i, j, shortened, extended, gain };
+                }
+              }
+            }
+          }
+        }
+        if (!best) break;
+        days[best.i] = best.shortened;
+        days[best.j] = best.extended;
+        improved = true;
+      }
+      if (improved) changed.push({ days, preferredCount: plan.preferredCount });
+    }
+    return changed;
+  }
+
   function planForDate({ date, owned = new Set(), preferred = [], target = activities.length, availability = 'flexible', strategy = 'easy', origin, reservations } = {}) {
     const ownedMask = maskForNames(owned);
     const ownedCount = count(ownedMask);
@@ -4234,7 +4434,69 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
     if (reservationConflicts.length) {
       return { ...summarizeDays([], ownedCount, goal, wanted, 0, departure), reservationConflicts, reservationNotices, alternatives: [] };
     }
-    if (!optionalBudget) return { ...combine(), alternatives: [] };
+    function finishBookedPlans(candidates) {
+      const key = (plan) => plan.days.map((day) => day.date + ':' +
+        day.stops.flatMap((stop) => stop.blocks.map((block) => block.activity.id + '@' + block.startMinute)).join(',')).join('/');
+      const unique = new Map(candidates.map((plan) => [key(plan), plan]));
+      const sorted = [...unique.values()];
+      const weekend = availability === 'weekends';
+      const result = rankRecommendations(sorted, goal, favorites, weekend);
+      const improvements = improveBookedTrips([result, ...result.alternatives], bookings, departure, favorites);
+      for (const { days, preferredCount } of improvements) {
+        const plan = { ...summarizeDays(days, ownedCount, goal, wanted, preferredCount, departure), reservationNotices };
+        unique.set(key(plan), plan);
+      }
+      const pool = [...unique.values()];
+      return includeCompactAlternative(improvements.length ? rankRecommendations(pool, goal, favorites, weekend) : result, pool, availability);
+    }
+    // A small reward may need only one or two more stamps after the bookings.
+    // Compare the cost of inserting each stamp across all booked dates before
+    // letting an earlier day consume the entire allowance.
+    function fillAcrossBookedDates() {
+      const rows = reservedDates.map((date) => {
+        const slots = bookings.byDate.get(date);
+        const order = [...slots].sort((a, b) => a.minute - b.minute).map((slot) => slot.activity);
+        const day = replay(date, slots, order);
+        return { date, slots, order, day };
+      });
+      function replay(date, slots, order) {
+        return buildReservedDay({ date, slots, departure, closeMinute: recommendationClose, replayOrder: order }).day;
+      }
+      let assigned = fixedMask;
+      const targetCount = goal - ownedCount;
+      while (count(assigned) < targetCount) {
+        let best;
+        for (const row of rows) {
+          if (!row.day) return null;
+          for (const activity of selected(openMask & availableOn.get(row.date) & ~assigned)) {
+            const bit = activityBits.get(activity.name);
+            for (let i = 0; i <= row.order.length; i++) {
+              const order = [...row.order.slice(0, i), activity, ...row.order.slice(i)];
+              const day = replay(row.date, row.slots, order);
+              if (!day) continue;
+              const score = [favorites & bit ? -1 : 0, lunchDelay(day) - lunchDelay(row.day),
+                travelCost(day) - travelCost(row.day), flexibleMinutes(day) - flexibleMinutes(row.day),
+                (day.endMinute - day.startMinute) - (row.day.endMinute - row.day.startMinute)];
+              if (!best || compareScores(score, best.score) < 0) {
+                best = { row, order, day, bit, score };
+              }
+            }
+          }
+        }
+        if (!best) return null;
+        best.row.order = best.order;
+        best.row.day = best.day;
+        assigned |= best.bit;
+      }
+      return { ...summarizeDays(rows.map((row) => row.day), ownedCount, goal, wanted, count(assigned & favorites), departure), reservationNotices };
+    }
+    if (!optionalBudget) {
+      const current = combine();
+      if (!reservedDates.length) return { ...current, alternatives: [] };
+      const canChoose = reservedDates.length > 1 && scheduledMask !== fixedMask;
+      const shared = canChoose ? fillAcrossBookedDates() : null;
+      return finishBookedPlans(shared ? [current, shared] : [current]);
+    }
     const alreadyScheduled = selected(ownedMask | scheduledMask).map((activity) => activity.name);
     const rest = recommendOpenDates({ ...options, owned: alreadyScheduled }, openDates, bookings.mask);
     const candidates = [rest, ...rest.alternatives].map((plan) => combine(plan.days, plan.preferredCount));
@@ -4352,12 +4614,70 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
       }
       for (const layout of layouts) fitLayout(groups, layout.dates);
     }
-    // Different templates can yield exactly the same scheduled stops and appointments.
-    const unique = new Map(candidates.map((plan) => [plan.days.map((day) => day.date + ':' +
-      day.stops.flatMap((stop) => stop.blocks.map((block) => block.activity.id + '@' + block.startMinute)).join(',')).join('/'), plan]));
-    const sorted = [...unique.values()];
-    const result = rankRecommendations(sorted, goal, favorites, availability === 'weekends');
-    return includeCompactAlternative(result, sorted, availability);
+    const result = finishBookedPlans(candidates);
+    if (!result.reachedGoal || result.days.length <= reservedDates.length) return result;
+
+    // A nearly full booked day may be missing just one long activity. Before
+    // dedicating a whole extra outing to it, try transferring a flexible stamp
+    // to another booked date and replay both complete days with their times fixed.
+    const schedules = new Map();
+    let trials = 0;
+    function fitBookedMask(date, mask) {
+      if ((mask & availableOn.get(date)) !== mask) return null;
+      const key = date + '/' + mask;
+      if (!schedules.has(key)) {
+        if (++trials > 160) return null;
+        const options = { date, slots: bookings.byDate.get(date), eligibleMask: mask,
+          cap: count(mask), preferredMask: favorites, strategy: 'direct', departure };
+        let fit = buildReservedDay({ ...options, closeMinute: recommendationClose });
+        // A wider construction window can find a different ordering. Only the
+        // final replay under the recommendation deadline may qualify the day.
+        if (fit.mask !== mask) {
+          const wider = buildReservedDay({ ...options, closeMinute: dailyClose });
+          if (wider.mask === mask) fit = buildReservedDay({ ...options, closeMinute: recommendationClose,
+            replayOrder: wider.day.stops.flatMap((stop) => stop.activities) });
+        }
+        schedules.set(key, fit.mask === mask ? fit.day : null);
+      }
+      return schedules.get(key);
+    }
+    const compact = [];
+    const { alternatives, ...primary } = result;
+    for (const plan of [primary, ...alternatives]) {
+      const extra = plan.days.filter((day) => !fixedOn.has(day.date));
+      if (!plan.reachedGoal || extra.length !== 1 || extra[0].count !== 1) continue;
+      const pending = activityBits.get(extra[0].stops[0].activities[0].name);
+      const booked = plan.days.filter((day) => fixedOn.has(day.date));
+      const masks = booked.map((day) => maskForNames(day.stops.flatMap((stop) => stop.activities.map((activity) => activity.name))));
+      function submit(days) {
+        compact.push({ ...summarizeDays(days, ownedCount, goal, wanted, plan.preferredCount, departure), reservationNotices });
+      }
+      for (const [i, source] of booked.entries()) {
+        if (!(availableOn.get(source.date) & pending)) continue;
+        const added = masks[i] | pending;
+        const direct = fitBookedMask(source.date, added);
+        if (direct) {
+          submit(booked.map((day, k) => k === i ? direct : day));
+          continue;
+        }
+        for (const activity of selected(masks[i] & walkMask & ~fixedMask)) {
+          const move = activityBits.get(activity.name);
+          const sourceDay = fitBookedMask(source.date, added ^ move);
+          if (!sourceDay) continue;
+          for (const [j, destination] of booked.entries()) {
+            if (j === i) continue;
+            const destinationDay = fitBookedMask(destination.date, masks[j] | move);
+            if (!destinationDay) continue;
+            const days = booked.slice();
+            days[i] = sourceDay;
+            days[j] = destinationDay;
+            submit(days);
+          }
+        }
+      }
+    }
+    if (!compact.length) return result;
+    return finishBookedPlans([...compact, primary, ...alternatives]);
   }
 
   const endDay = (plan) => plan.days[plan.days.length - 1]?.date ?? calendar.end;
@@ -4619,10 +4939,14 @@ function createFixedVenuePlanner({ calendar, places, points, routes = [] }) {
   function rankRecommendations(alternatives, goal, favorites, weekendsFirst, mergeShops = false) {
     const rewardAtTarget = (plan) => (goal === 3 || goal === 6) && plan.rewardStops.some((stop) => stop.totalCount >= goal);
     const fullLength = (plan) => plan.durationMinutes + (plan.compressedMinutes ?? 0);
+    const booked = alternatives.some((plan) => plan.reservationNotices && plan.days.some((day) =>
+      day.stops.some((stop) => stop.blocks.some((block) => block.reserved))));
+    const lateLunch = (plan) => plan.days.reduce((total, day) => total + lunchDelay(day), 0);
     const comparePlans = (a, b) => Number(b.reachedGoal) - Number(a.reachedGoal) ||
       (!a.reachedGoal ? b.count - a.count : 0) ||
       (weekendsFirst ? a.weekdayDays - b.weekdayDays : endDay(a).localeCompare(endDay(b))) ||
       a.days.length - b.days.length ||
+      (booked ? lateLunch(a) - lateLunch(b) || travelCost(a) - travelCost(b) || flexibleMinutes(a) - flexibleMinutes(b) : 0) ||
       fullLength(a) - fullLength(b) || a.crossDistricts - b.crossDistricts ||
       a.travelMinutes - b.travelMinutes || a.multiCardDays - b.multiCardDays ||
       (a.checkInReductionMinutes ?? 0) - (b.checkInReductionMinutes ?? 0) ||
